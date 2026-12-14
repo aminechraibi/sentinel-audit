@@ -170,7 +170,6 @@ jobs:
         env:
           HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           HAS_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
-          HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           TAG="${{ steps.app_version.outputs.tag }}"
           if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "refs/tags/${TAG}$"; then
@@ -180,11 +179,11 @@ jobs:
             echo "skip_release=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "$HAS_KEYSTORE" = "true" ] && [ "$HAS_STORE_PASS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
+          if [ "$HAS_KEYSTORE" = "true" ] && [ "$HAS_STORE_PASS" = "true" ]; then
             echo "has_secrets=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_secrets=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD) not configured; skipping signed release publishing."
+            echo "::notice::Release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD) not configured; skipping signed release publishing."
           fi
 
       - name: Restore & Verify Release Keystore
@@ -192,19 +191,31 @@ jobs:
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
+          RAW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.ANDROID_KEYSTORE_ALIAS || '' }}
         run: |
           KEYSTORE_FILE="${{ runner.temp }}/release-keystore.jks"
           echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
-          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null
-          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+          RESOLVED_ALIAS="$RAW_KEY_ALIAS"
+          if [ -z "$RESOLVED_ALIAS" ]; then
+            DETECTED=$(keytool -list -keystore "$KEYSTORE_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" 2>/dev/null \
+              | grep "PrivateKeyEntry" | head -n1 | cut -d',' -f1 | tr -d '[:space:]')
+            RESOLVED_ALIAS="${DETECTED:-upload}"
+          fi
+
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$RESOLVED_ALIAS" > /dev/null
+          echo "Using release signing key alias: $RESOLVED_ALIAS"
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE"
+            echo "ANDROID_KEY_ALIAS=$RESOLVED_ALIAS"
+            echo "ANDROID_KEYSTORE_ALIAS=$RESOLVED_ALIAS"
+          } >> "$GITHUB_ENV"
 
       - name: Assemble Signed Release APK
         if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           GRADLE_CMD="./gradlew"
           if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
