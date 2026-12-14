@@ -1,0 +1,219 @@
+name: Build, Sign & Release APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+
+  pull_request:
+    branches:
+      - main
+      - master
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+
+  # ==========================================================
+  # TEST
+  # ==========================================================
+
+  test:
+    name: Run Unit & Robolectric Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Ensure Gradle Wrapper
+        run: |
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            gradle wrapper --gradle-version 9.3.1
+          fi
+          chmod +x ./gradlew || true
+
+      - name: Restore Debug Keystore
+        run: |
+          if [ -f "debug.keystore.base64" ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run Unit Tests
+        run: |
+          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            ./gradlew :app:testDebugUnitTest --no-daemon
+          else
+            gradle :app:testDebugUnitTest --no-daemon
+          fi
+
+
+  # ==========================================================
+  # RELEASE
+  # ==========================================================
+
+  release:
+    name: Build, Sign & Publish Sentinel Audit APK
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Ensure Gradle Wrapper
+        run: |
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            gradle wrapper --gradle-version 9.3.1
+          fi
+          chmod +x ./gradlew || true
+
+      - name: Read App Version from app/build.gradle.kts
+        id: app_version
+        run: |
+          VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          echo "version_name=${VERSION_NAME:-1.0}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE:-1}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION_NAME:-1.0}" >> "$GITHUB_OUTPUT"
+          echo "Detected Sentinel Audit v${VERSION_NAME:-1.0} (code ${VERSION_CODE:-1})"
+
+      - name: Check Release Tag & Signing Secrets
+        id: release_gate
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          TAG="${{ steps.app_version.outputs.tag }}"
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+            echo "skip_release=true" >> "$GITHUB_OUTPUT"
+            echo "Tag ${TAG} already exists on origin; skipping duplicate GitHub Release."
+          else
+            echo "skip_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$HAS_KEYSTORE" = "true" ] && [ "$HAS_STORE_PASS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
+            echo "has_secrets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_secrets=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD) not configured; building unsigned/debug-checked release gate skipped."
+          fi
+
+      - name: Restore & Verify Release Keystore
+        if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
+        run: |
+          KEYSTORE_FILE="${{ runner.temp }}/release-keystore.jks"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Assemble Signed Release APK
+        if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            ./gradlew :app:assembleRelease --no-daemon
+          else
+            gradle :app:assembleRelease --no-daemon
+          fi
+
+      - name: Verify Signed APK & Generate SHA-256 Checksum
+        if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
+        id: apk_output
+        run: |
+          APK_SOURCE=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
+          if [ -z "$APK_SOURCE" ]; then
+            echo "::error::Release APK not found under app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          mkdir -p release-output
+          OUT_APK="release-output/sentinel-audit-v${{ steps.app_version.outputs.version_name }}-release.apk"
+          cp "$APK_SOURCE" "$OUT_APK"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$OUT_APK"
+          fi
+
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          cat "${OUT_APK}.sha256"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release APK Artifact
+        if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-audit-v${{ steps.app_version.outputs.version_name }}
+          path: |
+            ${{ steps.apk_output.outputs.apk_path }}
+            ${{ steps.apk_output.outputs.sha_path }}
+          retention-days: 30
+
+      - name: Create Git Tag & Publish GitHub Release
+        if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.app_version.outputs.tag }}
+          name: Sentinel Audit ${{ steps.app_version.outputs.tag }}
+          files: |
+            ${{ steps.apk_output.outputs.apk_path }}
+            ${{ steps.apk_output.outputs.sha_path }}
+          body: |
+            ## Sentinel Audit ${{ steps.app_version.outputs.tag }} (Build ${{ steps.app_version.outputs.version_code }})
+
+            ### Highlights
+            - **On-Device Wireless ADB (`libadb-android`)**: Android 11+ self-pairing & mDNS discovery with zero root or external PC required.
+            - **Optional Shizuku & Native Android API Fallback**: Transparent capability reporting for every system check.
+            - **Offline Anti-Spyware & Forensic Auditing**: Package SHA-256 digests, signing certificate analysis, hidden apps (`pm list packages -u`), Accessibility & Device Admin surface, Verified Boot / SELinux / Samsung Knox e-fuse & Auto Blocker checks, User CA certificates, VPNs, and live network sockets.
+            - **MVT-Compatible STIX2 IOC Database**: Bundled offline baseline + HTTPS/local `.stix2` & JSON import.
+            - **Optional VirusTotal v3 Hash Lookup**: User-supplied key stored with Android Keystore AES-256-GCM encryption; 100% offline capable without VirusTotal.
+            - **Forensic Export**: Structured JSON & HTML reports plus false-positive allowlisting.
+
+            Verify integrity with `sha256sum -c sentinel-audit-v${{ steps.app_version.outputs.version_name }}-release.apk.sha256`.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup Temporary Keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/release-keystore.jks"

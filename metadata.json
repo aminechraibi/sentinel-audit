@@ -1,0 +1,6 @@
+{
+  "name": "Sentinel Audit",
+  "description": "Native Android security and anti-spyware auditor with wireless ADB, Shizuku, offline IOCs, and forensic reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
