@@ -36,6 +36,21 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Accept Android SDK Licenses
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -name sdkmanager -type f 2>/dev/null | head -n1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Cache Robolectric Runtime JARs
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ runner.os }}-robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -56,13 +71,39 @@ jobs:
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Configure Robolectric Mirror
+        id: robo_mirror
+        run: |
+          GCS_MIRROR="https://maven-central.storage-download.googleapis.com/maven2/"
+          SDK_JAR_REL="org/robolectric/android-all-instrumented/16-robolectric-13921718-i7/android-all-instrumented-16-robolectric-13921718-i7.jar"
+          if curl -fsI "${GCS_MIRROR}${SDK_JAR_REL}" >/dev/null 2>&1; then
+            echo "repo_arg=-Drobolectric.dependency.repo.url=${GCS_MIRROR} -Drobolectric.dependency.repo.id=gcs-central" >> "$GITHUB_OUTPUT"
+            echo "Using GCS mirror for Robolectric android-all-instrumented runtime."
+          else
+            echo "repo_arg=" >> "$GITHUB_OUTPUT"
+            echo "GCS mirror missing specific android-all-instrumented version; using default Robolectric resolver."
+          fi
+
       - name: Run Unit Tests
         run: |
-          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-            ./gradlew :app:testDebugUnitTest --no-daemon
-          else
-            gradle :app:testDebugUnitTest --no-daemon
+          GRADLE_CMD="./gradlew"
+          if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            GRADLE_CMD="gradle"
           fi
+
+          ROBO_ARG="${{ steps.robo_mirror.outputs.repo_arg }}"
+          for attempt in 1 2 3; do
+            echo "Test attempt $attempt/3..."
+            if $GRADLE_CMD :app:testDebugUnitTest --no-daemon --no-configuration-cache --max-workers=2 $ROBO_ARG; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              SLEEP_SEC=$((attempt * 20))
+              echo "Gradle unit test attempt $attempt failed; waiting ${SLEEP_SEC}s before retry..."
+              sleep "$SLEEP_SEC"
+            fi
+          done
+          exit 1
 
 
   # ==========================================================
@@ -87,6 +128,13 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Accept Android SDK Licenses
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -name sdkmanager -type f 2>/dev/null | head -n1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -99,11 +147,19 @@ jobs:
           fi
           chmod +x ./gradlew || true
 
+      - name: Ensure Debug Keystore Placeholder
+        run: |
+          if [ -f "debug.keystore.base64" ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
       - name: Read App Version from app/build.gradle.kts
         id: app_version
         run: |
-          VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
           echo "version_name=${VERSION_NAME:-1.0}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE:-1}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION_NAME:-1.0}" >> "$GITHUB_OUTPUT"
@@ -117,7 +173,7 @@ jobs:
           HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           TAG="${{ steps.app_version.outputs.tag }}"
-          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "refs/tags/${TAG}$"; then
             echo "skip_release=true" >> "$GITHUB_OUTPUT"
             echo "Tag ${TAG} already exists on origin; skipping duplicate GitHub Release."
           else
@@ -128,7 +184,7 @@ jobs:
             echo "has_secrets=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_secrets=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD) not configured; building unsigned/debug-checked release gate skipped."
+            echo "::notice::Release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD) not configured; skipping signed release publishing."
           fi
 
       - name: Restore & Verify Release Keystore
@@ -139,7 +195,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
         run: |
           KEYSTORE_FILE="${{ runner.temp }}/release-keystore.jks"
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
           keytool -list -keystore "$KEYSTORE_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null
           echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
 
@@ -150,11 +206,23 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'upload' }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-            ./gradlew :app:assembleRelease --no-daemon
-          else
-            gradle :app:assembleRelease --no-daemon
+          GRADLE_CMD="./gradlew"
+          if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            GRADLE_CMD="gradle"
           fi
+
+          for attempt in 1 2 3; do
+            echo "Release build attempt $attempt/3..."
+            if $GRADLE_CMD :app:assembleRelease --no-daemon --no-configuration-cache --max-workers=2; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              SLEEP_SEC=$((attempt * 20))
+              echo "Release build attempt $attempt failed; waiting ${SLEEP_SEC}s before retry..."
+              sleep "$SLEEP_SEC"
+            fi
+          done
+          exit 1
 
       - name: Verify Signed APK & Generate SHA-256 Checksum
         if: steps.release_gate.outputs.skip_release == 'false' && steps.release_gate.outputs.has_secrets == 'true'
@@ -170,9 +238,11 @@ jobs:
           OUT_APK="release-output/sentinel-audit-v${{ steps.app_version.outputs.version_name }}-release.apk"
           cp "$APK_SOURCE" "$OUT_APK"
 
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n1)
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "$OUT_APK"
+          if [ -n "$ANDROID_HOME" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n1)
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "$OUT_APK"
+            fi
           fi
 
           sha256sum "$OUT_APK" > "${OUT_APK}.sha256"

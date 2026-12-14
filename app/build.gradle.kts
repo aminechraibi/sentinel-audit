@@ -100,6 +100,12 @@ android {
         System.getProperty("robolectric.dependency.dir")?.let { dir ->
           it.systemProperty("robolectric.dependency.dir", dir)
         }
+        System.getProperty("robolectric.dependency.repo.url")?.let { repoUrl ->
+          it.systemProperty("robolectric.dependency.repo.url", repoUrl)
+        }
+        System.getProperty("robolectric.dependency.repo.id")?.let { repoId ->
+          it.systemProperty("robolectric.dependency.repo.id", repoId)
+        }
       }
     }
   }
